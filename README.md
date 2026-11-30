@@ -54,7 +54,7 @@
 ### 方法一：GitHub Raw 链接（推荐）
 
 ```bash
-bash <(curl -sL https://raw.githubusercontent.com/Madhatter2099/TCP-Optimize/main/tcp.sh)
+bash <(curl -sL https://raw.githubusercontent.com/Dumbledore2233/TCP-Optimize-Alpine/main/tcp.sh)
 ```
 
 > [!TIP]
@@ -65,13 +65,13 @@ bash <(curl -sL https://raw.githubusercontent.com/Madhatter2099/TCP-Optimize/mai
 [jsDelivr](https://www.jsdelivr.com/) 是 GitHub 的全球 CDN 镜像，当 `raw.githubusercontent.com` 不可达时使用：
 
 ```bash
-bash <(curl -sL https://cdn.jsdelivr.net/gh/Madhatter2099/TCP-Optimize@main/tcp.sh)
+bash <(curl -sL https://cdn.jsdelivr.net/gh/Dumbledore2233/TCP-Optimize-Alpine@main/tcp.sh)
 ```
 
 ### 方法三：手动下载
 
 ```bash
-wget -O /usr/local/bin/tcp.sh https://raw.githubusercontent.com/Madhatter2099/TCP-Optimize/main/tcp.sh
+wget -O /usr/local/bin/tcp.sh https://raw.githubusercontent.com/Dumbledore2233/TCP-Optimize-Alpine/main/tcp.sh
 chmod +x /usr/local/bin/tcp.sh
 ln -sf /usr/local/bin/tcp.sh /usr/local/bin/t
 t
@@ -88,7 +88,7 @@ t
 ```
 ==================================================
          TCP/UDP 网络深度调优与性能看板 v2.1
-  github.com/Madhatter2099/TCP-Optimize
+  github.com/Dumbledore2233/TCP-Optimize-Alpine
                    快捷命令: t
 ==================================================
   1. 设置 IPv4 优先解析     [已激活]  解决 IPv6 绕路卡顿
