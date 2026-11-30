@@ -7,13 +7,13 @@
 #   - RPS + iptables/nftables MSS Clamp 持久化（systemd oneshot 服务）
 #   - 新增 4 种工作负载配置模板 (Profiles)
 #   - 新增 网络性能基准测试（实时状态 + ping 测试 + 建议命令）
-# github.com/Madhatter2099/TCP-Optimize (原版基础)
+# github.com/Dumbledore2233/TCP-Optimize-Alpine (原版基础)
 # ==================================================
 
 SCRIPT_PATH="/usr/local/bin/tcp.sh"
 SHORTCUT_PATH="/usr/local/bin/t"
 
-# 命令行参数支持（用于 systemd 持久化服务调用）
+# 命令行参数支持（用于持久化服务调用）
 if [ "$1" = "--apply-rps" ]; then
     optimize_nic
     exit 0
@@ -22,7 +22,7 @@ elif [ "$1" = "--apply-mss" ]; then
     exit 0
 fi
 
-if [ "$EUID" -ne 0 ]; then
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
     echo -e "\033[0;31m错误: 必须使用 root 权限运行此脚本！\033[0m"
     exit 1
 fi
@@ -47,12 +47,130 @@ print_fail() { echo -e " ${RED}✘${NC} $1"; }
 print_info() { echo -e " ${CYAN}ℹ${NC} $1"; }
 
 # ==================================================
+# 辅助：包安装与内核参数权限检测（适配 Alpine/Debian + 容器权限）
+# ==================================================
+install_pkg() {
+    local pkg="$1"
+    if command -v "$pkg" &>/dev/null; then
+        return 0
+    fi
+    if command -v apk &>/dev/null; then
+        apk add --no-cache "$pkg" >/dev/null 2>&1 || return 1
+    elif command -v apt-get &>/dev/null; then
+        apt-get update -qq && apt-get install -y -qq "$pkg" >/dev/null 2>&1 || return 1
+    elif command -v yum &>/dev/null; then
+        yum install -y -q "$pkg" >/dev/null 2>&1 || return 1
+    else
+        return 1
+    fi
+}
+
+# 将 sysctl 键名（如 net.ipv4.ip_forward）转为 /proc/sys 路径
+sysctl_key_to_path() {
+    local key="$1"
+    echo "/proc/sys/${key//./\/}"
+}
+
+# 检测单个 sysctl 参数是否具备修改权限（返回 0 表示可修改，1 表示无权限或不存在）
+can_modify_sysctl() {
+    local key="$1"
+    local val="$2"
+    local path
+    path=$(sysctl_key_to_path "$key")
+
+    if [ ! -e "$path" ]; then
+        return 1
+    fi
+    if [ ! -w "$path" ]; then
+        return 1
+    fi
+
+    local cur_val
+    cur_val=$(cat "$path" 2>/dev/null) || return 1
+    # 尝试写入当前值或目标值做权限试探，避免 Operation not permitted
+    if echo "$val" > "$path" 2>/dev/null; then
+        # 若试探写入了目标值，保持；若需恢复原值可由调用方决定
+        return 0
+    elif echo "$cur_val" > "$path" 2>/dev/null; then
+        return 1
+    else
+        return 1
+    fi
+}
+
+# 安全设置单个 sysctl 参数（先检测权限，无误后再修改）
+safe_sysctl_set() {
+    local key="$1"
+    local val="$2"
+    local path
+    path=$(sysctl_key_to_path "$key")
+
+    if [ ! -e "$path" ]; then
+        print_warn "参数不存在，跳过: $key"
+        return 1
+    fi
+    if [ ! -w "$path" ]; then
+        print_warn "无修改权限（只读/受限），跳过: $key"
+        return 1
+    fi
+
+    if sysctl -w "${key}=${val}" &>/dev/null || echo "$val" > "$path" 2>/dev/null; then
+        return 0
+    else
+        print_warn "修改被拒绝（权限不足），跳过: $key"
+        return 1
+    fi
+}
+
+# 根据权限检测结果过滤多行 sysctl 配置内容，仅保留有权限修改的参数
+filter_permitted_sysctl_lines() {
+    local line key val path
+    while IFS= read -r line || [ -n "$line" ]; do
+        # 保留注释与空行
+        if [[ -z "$line" ]] || [[ "$line" =~ ^[[:space:]]*# ]]; then
+            printf '%s\n' "$line"
+            continue
+        fi
+        key=$(echo "$line" | awk -F= '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1}')
+        val=$(echo "$line" | awk -F= '{sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0); print $0}')
+        if [ -n "$key" ] && can_modify_sysctl "$key" "$val"; then
+            printf '%s\n' "$line"
+        else
+            print_warn "当前环境无权限或不支持修改内核参数: $key（已跳过写入）" >&2
+        fi
+    done
+}
+
+# 安全应用 sysctl 配置文件（先检测各参数权限）
+safe_apply_sysctl_conf() {
+    local conf_file="$1"
+    [ ! -f "$conf_file" ] && return 1
+
+    local applied_any=0
+    local failed_any=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ -z "$line" ]] || [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        local key val
+        key=$(echo "$line" | awk -F= '{gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1}')
+        val=$(echo "$line" | awk -F= '{sub(/^[^=]*=/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0); print $0}')
+        [ -z "$key" ] && continue
+        if safe_sysctl_set "$key" "$val"; then
+            applied_any=1
+        else
+            failed_any=1
+        fi
+    done < "$conf_file"
+
+    [ "$failed_any" -eq 0 ] && return 0 || return 1
+}
+
+# ==================================================
 # 1. 自动安装与快捷键设置（保持原逻辑）
 # ==================================================
 if [ "$_" != "$SCRIPT_PATH" ] && [ "$0" != "$SCRIPT_PATH" ]; then
     echo -e "${YELLOW}>>> 正在安装脚本到本地系统...${NC}"
     mkdir -p /usr/local/bin
-    curl -sL "https://raw.githubusercontent.com/Madhatter2099/TCP-Optimize/main/tcp.sh" -o "$SCRIPT_PATH"
+    curl -sL "https://raw.githubusercontent.com/Dumbledore2233/TCP-Optimize-Alpine/main/tcp.sh" -o "$SCRIPT_PATH"
     chmod +x "$SCRIPT_PATH"
     if [ ! -f "$SHORTCUT_PATH" ] || [ ! -L "$SHORTCUT_PATH" ]; then
         ln -sf "$SCRIPT_PATH" "$SHORTCUT_PATH"
@@ -67,7 +185,7 @@ fi
 # ==================================================
 check_update() {
     printf "${YELLOW}正在同步最新脚本...${NC}\n"
-    curl -sL "https://raw.githubusercontent.com/Madhatter2099/TCP-Optimize/main/tcp.sh" -o "$SCRIPT_PATH.tmp"
+    curl -sL "https://raw.githubusercontent.com/Dumbledore2233/TCP-Optimize-Alpine/main/tcp.sh" -o "$SCRIPT_PATH.tmp"
     if [ $? -eq 0 ] && [ -s "$SCRIPT_PATH.tmp" ]; then
         mv "$SCRIPT_PATH.tmp" "$SCRIPT_PATH"
         chmod +x "$SCRIPT_PATH"
@@ -107,15 +225,24 @@ LIMITS_OPT="/etc/security/limits.d/99-network-performance.conf"
 
 RPS_SERVICE="/etc/systemd/system/rps-optimize.service"
 MSS_SERVICE="/etc/systemd/system/mss-clamp.service"
+OPENRC_RPS="/etc/init.d/rps-optimize"
+OPENRC_MSS="/etc/init.d/mss-clamp"
 
 # --------------------------------------------------
 # 辅助：MSS Clamp 独立函数（支持持久化调用）
 # --------------------------------------------------
 apply_mss_clamp() {
     if command -v iptables &>/dev/null; then
+        if ! iptables -t mangle -L POSTROUTING -n &>/dev/null; then
+            print_warn "当前环境无权限操作 iptables mangle 表或模块不可用，跳过 MSS Clamp"
+            return 1
+        fi
         iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
-        iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
-        print_ok "MSS Clamp 规则已部署/刷新 (iptables)"
+        if iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null; then
+            print_ok "MSS Clamp 规则已部署/刷新 (iptables)"
+        else
+            print_warn "无权限添加 MSS Clamp 规则（Operation not permitted），已跳过"
+        fi
     else
         print_warn "未找到 iptables，跳过 MSS Clamp"
     fi
@@ -150,7 +277,7 @@ EOF
 }
 
 # --------------------------------------------------
-# 3b. BBR + FQ（修正版本描述）
+# 3b. BBR + FQ（修正版本描述 + 权限检测）
 # --------------------------------------------------
 enable_bbr() {
     echo -e "\n${YELLOW}>>> 正在激活 BBR + FQ 拥塞算法...${NC}"
@@ -159,11 +286,19 @@ enable_bbr() {
         read -p "按回车返回..."
         return
     fi
+
+    if ! can_modify_sysctl "net.core.default_qdisc" "fq" || ! can_modify_sysctl "net.ipv4.tcp_congestion_control" "bbr"; then
+        print_warn "当前容器/系统无权限修改 BBR 或 qdisc 内核参数（需宿主机支持或放行），已取消修改。"
+        read -p "按回车返回..."
+        return
+    fi
+
+    mkdir -p "$(dirname "$SYSCTL_BBR_CONF")"
     cat > "$SYSCTL_BBR_CONF" <<'EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
-    sysctl --system &>/dev/null
+    safe_apply_sysctl_conf "$SYSCTL_BBR_CONF" &>/dev/null
 
     local current_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
     local current_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
@@ -194,7 +329,7 @@ EOF
 }
 
 # --------------------------------------------------
-# 3c. 生产级内核深度调优（保持原逻辑 + 调用 MSS 函数）
+# 3c. 生产级内核深度调优（保持原逻辑 + 权限检测 + 调用 MSS 函数）
 # --------------------------------------------------
 smart_tune() {
     echo -e "\n${YELLOW}>>> 正在启动系统环境扫描...${NC}"
@@ -221,8 +356,9 @@ smart_tune() {
     echo -e " 动态缓冲区: ${CYAN}$((buf_bytes / 1024 / 1024))MB${NC} (总内存 5%, 范围 4-256MB)"
     echo -e " Conntrack 表: ${CYAN}${conntrack_max}${NC} 条目"
 
-    echo -e "\n${YELLOW}>>> 正在写入内核参数配置...${NC}"
-    cat > "$SYSCTL_OPT" <<EOF
+    echo -e "\n${YELLOW}>>> 正在检测权限并写入内核参数配置...${NC}"
+    mkdir -p "$(dirname "$SYSCTL_OPT")"
+    cat <<EOF | filter_permitted_sysctl_lines > "$SYSCTL_OPT"
 # ===== TCP/UDP 网络性能调优 (v2.1 生产级动态) =====
 # 由 tcp.sh 自动生成，勿手动编辑
 net.core.default_qdisc = fq
@@ -264,16 +400,20 @@ net.netfilter.nf_conntrack_udp_timeout_stream = 180
 EOF
 
     modprobe nf_conntrack &>/dev/null || true
-    sysctl --system &>/dev/null
+    safe_apply_sysctl_conf "$SYSCTL_OPT" &>/dev/null
     local sysctl_exit=$?
 
-    mkdir -p /etc/security/limits.d/
-    cat > "$LIMITS_OPT" <<'EOF'
-* soft nofile 1048576
-* hard nofile 1048576
-* soft nproc 65535
-* hard nproc 65535
+    if [ -d /etc/security ] || ! command -v apk &>/dev/null; then
+        mkdir -p /etc/security/limits.d/ 2>/dev/null || true
+        if [ -w /etc/security/limits.d/ ]; then
+            cat > "$LIMITS_OPT" <<'EOF'
+- soft nofile 1048576
+- hard nofile 1048576
+- soft nproc 65535
+- hard nproc 65535
 EOF
+        fi
+    fi
 
     apply_mss_clamp
 
@@ -281,24 +421,24 @@ EOF
 
     echo -e "\n${GREEN}✅ 内核调优完成，配置变更对比:${NC}"
     draw_line
-    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "拥塞算法" "$old_cc" "bbr"
-    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "最大连接队列" "$old_somax" "65535"
-    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "文件句柄" "$old_file" "1048576"
+    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "拥塞算法" "$old_cc" "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
+    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "最大连接队列" "$old_somax" "$(sysctl -n net.core.somaxconn 2>/dev/null)"
+    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "文件句柄" "$old_file" "$(ulimit -n)"
     printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "网络缓冲" "$((old_rmem / 1024 / 1024))MB" "$((buf_bytes / 1024 / 1024))MB"
     printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "Conntrack" "65536" "$conntrack_max"
-    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "IP 转发" "—" "已开启"
+    printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "IP 转发" "—" "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)"
     printf " %-14s: %-15s -> ${GREEN}%-15s${NC}\n" "ECN 模式" "—" "被动响应(2)"
     draw_line
 
     if [ $sysctl_exit -ne 0 ]; then
-        print_warn "部分参数可能未生效，请检查 dmesg。"
+        print_warn "部分参数无权限或未生效（容器常见），请检查 dmesg 或宿主机配置。"
     fi
 
-    print_info "所有配置已持久化至 ${PURPLE}$SYSCTL_OPT${NC}"
+    print_info "所有有权限的配置已持久化至 ${PURPLE}$SYSCTL_OPT${NC}"
     print_info "重启后配置依然生效。RPS/MSS 持久化服务请在对应选项中启用。"
 
     # 询问是否为 MSS 创建持久化服务
-    read -p "是否创建 systemd 服务使 MSS Clamp 持久化（推荐）？[Y/n]: " mss_persist
+    read -p "是否创建持久化服务使 MSS Clamp 持久化（推荐）？[Y/n]: " mss_persist
     if [[ "$mss_persist" =~ ^[Yy]$ ]] || [ -z "$mss_persist" ]; then
         setup_mss_persistence
     fi
@@ -307,13 +447,13 @@ EOF
 }
 
 # --------------------------------------------------
-# 3d. 网卡多核中断分发 (RPS) + 持久化询问
+# 3d. 网卡多核中断分发 (RPS) + 权限检测 + 持久化询问
 # --------------------------------------------------
 optimize_nic() {
     echo -e "\n${YELLOW}>>> 正在执行多核心中断分发 (RPS/RFS) 优化...${NC}"
     if ! command -v ethtool &>/dev/null; then
         echo -e "${YELLOW}正在安装 ethtool...${NC}"
-        apt-get update -qq && apt-get install -y -qq ethtool 2>/dev/null || yum install -y -q ethtool 2>/dev/null || true
+        install_pkg ethtool || true
     fi
 
     local interfaces=$(ls /sys/class/net | grep -vE '^(lo|docker[0-9]*|veth|br-|virbr|any|sit[0-9]*|tun[0-9]*|tap[0-9]*|wg[0-9]*|dummy)$')
@@ -333,20 +473,29 @@ optimize_nic() {
         [ -n "$max_rx" ] && ethtool -G "$eth" rx "$max_rx" 2>/dev/null || true
         [ -n "$max_tx" ] && ethtool -G "$eth" tx "$max_tx" 2>/dev/null || true
 
+        local eth_ok=0
         for rps_file in /sys/class/net/$eth/queues/rx-*/rps_cpus; do
-            [ -f "$rps_file" ] && echo "$rps_cpus" > "$rps_file"
+            if [ -f "$rps_file" ] && [ -w "$rps_file" ] && echo "$rps_cpus" > "$rps_file" 2>/dev/null; then
+                eth_ok=1
+            fi
         done
         for rfc_file in /sys/class/net/$eth/queues/rx-*/rps_flow_cnt; do
-            [ -f "$rfc_file" ] && echo "4096" > "$rfc_file"
+            if [ -f "$rfc_file" ] && [ -w "$rfc_file" ]; then
+                echo "4096" > "$rfc_file" 2>/dev/null || true
+            fi
         done
-        print_ok "接口 ${CYAN}$eth${NC}: RPS 掩码=0x${rps_cpus} (覆盖 ${cpu_count} 核心)"
-        configured=$((configured + 1))
+        if [ "$eth_ok" -eq 1 ]; then
+            print_ok "接口 ${CYAN}$eth${NC}: RPS 掩码=0x${rps_cpus} (覆盖 ${cpu_count} 核心)"
+            configured=$((configured + 1))
+        else
+            print_warn "接口 ${CYAN}$eth${NC}: 无权限修改 RPS 队列参数（容器常见），已跳过"
+        fi
     done
 
-    sysctl -w net.core.rps_sock_flow_entries=32768 &>/dev/null
+    safe_sysctl_set "net.core.rps_sock_flow_entries" "32768" &>/dev/null || true
 
     if [ "$configured" -eq 0 ]; then
-        print_warn "未找到可配置的网络接口。"
+        print_warn "未找到可配置或无权限修改 RPS 的网络接口。"
     else
         echo -e "\n${GREEN}✅ RPS/RFS 配置完成:${NC}"
         draw_line
@@ -358,7 +507,7 @@ optimize_nic() {
     fi
 
     # 询问是否创建持久化服务
-    read -p "是否创建 systemd 服务使 RPS/RFS 持久化（重启后自动生效，推荐）？[Y/n]: " rps_persist
+    read -p "是否创建持久化服务使 RPS/RFS 持久化（重启后自动生效，推荐）？[Y/n]: " rps_persist
     if [[ "$rps_persist" =~ ^[Yy]$ ]] || [ -z "$rps_persist" ]; then
         setup_rps_persistence
     fi
@@ -367,10 +516,11 @@ optimize_nic() {
 }
 
 # --------------------------------------------------
-# 持久化服务创建函数
+# 持久化服务创建函数（适配 systemd / OpenRC）
 # --------------------------------------------------
 setup_rps_persistence() {
-    cat > "$RPS_SERVICE" <<EOF
+    if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
+        cat > "$RPS_SERVICE" <<EOF
 [Unit]
 Description=RPS/RFS Network Optimization (created by tcp.sh v2.1)
 After=network.target
@@ -383,15 +533,36 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable rps-optimize.service &>/dev/null
-    systemctl start rps-optimize.service &>/dev/null
-    print_ok "RPS 持久化服务已创建并启用 → $RPS_SERVICE"
-    print_info "重启后将自动应用 RPS/RFS 优化。"
+        systemctl daemon-reload
+        systemctl enable rps-optimize.service &>/dev/null
+        systemctl start rps-optimize.service &>/dev/null
+        print_ok "RPS 持久化服务已创建并启用 → $RPS_SERVICE"
+        print_info "重启后将自动应用 RPS/RFS 优化。"
+    elif command -v rc-service &>/dev/null && [ -d /etc/init.d ]; then
+        cat > "$OPENRC_RPS" <<EOF
+#!/sbin/openrc-run
+description="RPS/RFS Network Optimization (created by tcp.sh v2.1)"
+depend() {
+    need net
+}
+start() {
+    ebegin "Applying RPS/RFS optimization"
+    /usr/local/bin/tcp.sh --apply-rps >/dev/null 2>&1
+    eend \$?
+}
+EOF
+        chmod +x "$OPENRC_RPS"
+        rc-update add rps-optimize default >/dev/null 2>&1 || true
+        rc-service rps-optimize start >/dev/null 2>&1 || true
+        print_ok "RPS OpenRC 服务已创建并启用 → $OPENRC_RPS"
+    else
+        print_warn "当前容器无 systemd/OpenRC，跳过服务创建（可手动将 /usr/local/bin/tcp.sh --apply-rps 加入启动项）"
+    fi
 }
 
 setup_mss_persistence() {
-    cat > "$MSS_SERVICE" <<EOF
+    if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
+        cat > "$MSS_SERVICE" <<EOF
 [Unit]
 Description=MSS Clamp for PMTU (created by tcp.sh v2.1)
 After=network.target
@@ -404,21 +575,48 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable mss-clamp.service &>/dev/null
-    systemctl start mss-clamp.service &>/dev/null
-    print_ok "MSS Clamp 持久化服务已创建并启用 → $MSS_SERVICE"
+        systemctl daemon-reload
+        systemctl enable mss-clamp.service &>/dev/null
+        systemctl start mss-clamp.service &>/dev/null
+        print_ok "MSS Clamp 持久化服务已创建并启用 → $MSS_SERVICE"
+    elif command -v rc-service &>/dev/null && [ -d /etc/init.d ]; then
+        cat > "$OPENRC_MSS" <<EOF
+#!/sbin/openrc-run
+description="MSS Clamp for PMTU (created by tcp.sh v2.1)"
+depend() {
+    need net
+}
+start() {
+    ebegin "Applying MSS Clamp"
+    /usr/local/bin/tcp.sh --apply-mss >/dev/null 2>&1
+    eend \$?
+}
+EOF
+        chmod +x "$OPENRC_MSS"
+        rc-update add mss-clamp default >/dev/null 2>&1 || true
+        rc-service mss-clamp start >/dev/null 2>&1 || true
+        print_ok "MSS Clamp OpenRC 服务已创建并启用 → $OPENRC_MSS"
+    else
+        print_warn "当前容器无 systemd/OpenRC，跳过服务创建（可手动将 /usr/local/bin/tcp.sh --apply-mss 加入启动项）"
+    fi
 }
 
 remove_all_persistence() {
-    systemctl disable --now rps-optimize.service mss-clamp.service 2>/dev/null || true
-    rm -f "$RPS_SERVICE" "$MSS_SERVICE"
-    systemctl daemon-reload 2>/dev/null || true
+    if command -v systemctl &>/dev/null && [ -d /run/systemd/system ]; then
+        systemctl disable --now rps-optimize.service mss-clamp.service 2>/dev/null || true
+        systemctl daemon-reload 2>/dev/null || true
+    elif command -v rc-service &>/dev/null; then
+        rc-service rps-optimize stop 2>/dev/null || true
+        rc-service mss-clamp stop 2>/dev/null || true
+        rc-update del rps-optimize default 2>/dev/null || true
+        rc-update del mss-clamp default 2>/dev/null || true
+    fi
+    rm -f "$RPS_SERVICE" "$MSS_SERVICE" "$OPENRC_RPS" "$OPENRC_MSS"
     print_ok "持久化服务已清理"
 }
 
 # --------------------------------------------------
-# 3e. 一键回退（增强持久化清理）
+# 3e. 一键回退（增强持久化清理 + 权限检测）
 # --------------------------------------------------
 rollback_all() {
     rm -f "$SYSCTL_OPT" "$LIMITS_OPT" "$SYSCTL_BBR_CONF"
@@ -427,14 +625,14 @@ rollback_all() {
     else
         sed -i '/precedence ::ffff:0:0\/96 100/d' /etc/gai.conf 2>/dev/null || true
     fi
-    sysctl -w net.ipv4.tcp_congestion_control=cubic &>/dev/null
-    sysctl -w net.core.default_qdisc=fq_codel &>/dev/null
-    sysctl -w net.core.rps_sock_flow_entries=0 &>/dev/null
+    safe_sysctl_set "net.ipv4.tcp_congestion_control" "cubic" &>/dev/null || true
+    safe_sysctl_set "net.core.default_qdisc" "fq_codel" &>/dev/null || true
+    safe_sysctl_set "net.core.rps_sock_flow_entries" "0" &>/dev/null || true
 
     local interfaces=$(ls /sys/class/net | grep -vE '^(lo|docker[0-9]*|veth|br-|virbr|any|sit[0-9]*|tun[0-9]*|tap[0-9]*|wg[0-9]*|dummy)$')
     for eth in $interfaces; do
         for rps_file in /sys/class/net/$eth/queues/rx-*/rps_cpus; do
-            [ -f "$rps_file" ] && echo "0" > "$rps_file"
+            [ -f "$rps_file" ] && [ -w "$rps_file" ] && echo "0" > "$rps_file" 2>/dev/null || true
         done
     done
 
@@ -443,7 +641,6 @@ rollback_all() {
     fi
 
     ulimit -n 1024 2>/dev/null || true
-    sysctl --system &>/dev/null
 
     remove_all_persistence
 
@@ -483,10 +680,12 @@ apply_workload_profile() {
     local conntrack_max=$((mem_total_kb / 16))
     [ "$conntrack_max" -lt 65536 ] && conntrack_max=65536
 
+    mkdir -p "$(dirname "$SYSCTL_OPT")"
+
     case "$profile_choice" in
         1)  # 轻量 Web
             echo -e "\n${GREEN}>>> 应用「轻量 Web」模板...${NC}"
-            cat > "$SYSCTL_OPT" <<EOF
+            cat <<EOF | filter_permitted_sysctl_lines > "$SYSCTL_OPT"
 # 轻量 Web 服务器模板
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -516,7 +715,7 @@ EOF
             [ "$proxy_buf" -gt "$buf_max" ] && proxy_buf=$buf_max
             local proxy_ct=$((mem_total_kb / 12))
             [ "$proxy_ct" -lt 131072 ] && proxy_ct=131072
-            cat > "$SYSCTL_OPT" <<EOF
+            cat <<EOF | filter_permitted_sysctl_lines > "$SYSCTL_OPT"
 # 高并发代理/VPN 模板 (Hysteria2/Xray 优化)
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -545,17 +744,22 @@ net.netfilter.nf_conntrack_tcp_timeout_established = 3600
 net.netfilter.nf_conntrack_udp_timeout = 30
 EOF
             # 代理场景加强 limits
-            cat > "$LIMITS_OPT" <<'EOF'
-* soft nofile 2097152
-* hard nofile 2097152
-* soft nproc 131072
-* hard nproc 131072
+            if [ -d /etc/security ] || ! command -v apk &>/dev/null; then
+                mkdir -p /etc/security/limits.d/ 2>/dev/null || true
+                if [ -w /etc/security/limits.d/ ]; then
+                    cat > "$LIMITS_OPT" <<'EOF'
+- soft nofile 2097152
+- hard nofile 2097152
+- soft nproc 131072
+- hard nproc 131072
 EOF
+                fi
+            fi
             print_ok "高并发代理/VPN 模板已应用（更大 UDP 缓冲 + 更高 conntrack + 更激进回收）"
             ;;
         3)  # 游戏/低延迟
             echo -e "\n${GREEN}>>> 应用「游戏/低延迟」模板...${NC}"
-            cat > "$SYSCTL_OPT" <<EOF
+            cat <<EOF | filter_permitted_sysctl_lines > "$SYSCTL_OPT"
 # 游戏/低延迟应用模板
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -582,7 +786,7 @@ EOF
             ;;
         4)  # 最大吞吐
             echo -e "\n${GREEN}>>> 应用「最大吞吐国际链路」模板...${NC}"
-            cat > "$SYSCTL_OPT" <<EOF
+            cat <<EOF | filter_permitted_sysctl_lines > "$SYSCTL_OPT"
 # 最大吞吐国际链路模板
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -615,7 +819,7 @@ EOF
     esac
 
     modprobe nf_conntrack &>/dev/null || true
-    sysctl --system &>/dev/null
+    safe_apply_sysctl_conf "$SYSCTL_OPT" &>/dev/null || true
     ulimit -n 1048576 2>/dev/null || true
     apply_mss_clamp
 
@@ -711,7 +915,7 @@ while true; do
     clear
     echo -e "${YELLOW}==================================================${NC}"
     echo -e "${YELLOW} TCP/UDP 网络深度调优与性能看板 v2.1 ${NC}"
-    echo -e "${GREEN} github.com/Madhatter2099/TCP-Optimize (Enhanced)${NC}"
+    echo -e "${GREEN} github.com/Dumbledore2233/TCP-Optimize-Alpine (Enhanced)${NC}"
     echo -e "${GREEN} 快捷命令: t ${NC}"
     echo -e "${YELLOW}==================================================${NC}"
     echo -e " 1. 设置 IPv4 优先解析 $status_ipv4     解决 IPv6 绕路卡顿"
